@@ -142,6 +142,7 @@ Future<SuiteResult> _runLocally(
   final sink = logFile.openWrite();
   final buffer = StringBuffer();
   final group = await startSuiteProcess(s.command, p.join(root, s.dir));
+  _track(group);
   final proc = group.process;
   await proc.stdin.close();
   var timedOut = false;
@@ -196,6 +197,7 @@ Future<SuiteResult> _runLocally(
     },
   );
   hard?.cancel();
+  _untrack(group);
   await sink.close();
   final parsed = parseTestOutput(buffer.toString());
   final r = SuiteResult(
@@ -241,6 +243,37 @@ class SuiteProcess {
     }
     process.kill(sig);
   }
+}
+
+// The suites that run now. A suite has its own process group, so Ctrl-C
+// in the terminal (SIGINT to podship's group) no longer reaches it: while
+// one runs, podship stops every live suite's group on SIGINT or SIGTERM,
+// then exits as the signal would have (130, 143).
+final _live = <SuiteProcess>{};
+final _signals = <StreamSubscription<ProcessSignal>>[];
+
+void _track(SuiteProcess s) {
+  _live.add(s);
+  if (_signals.isNotEmpty || !s.grouped) return;
+  void stopAll(ProcessSignal sig) {
+    for (final x in _live.toList()) {
+      x.signal(ProcessSignal.sigterm);
+    }
+    exit(sig == ProcessSignal.sigint ? 130 : 143);
+  }
+
+  for (final sig in [ProcessSignal.sigint, ProcessSignal.sigterm]) {
+    _signals.add(sig.watch().listen(stopAll));
+  }
+}
+
+void _untrack(SuiteProcess s) {
+  _live.remove(s);
+  if (_live.isNotEmpty) return;
+  for (final x in _signals) {
+    x.cancel();
+  }
+  _signals.clear();
 }
 
 /// Starts `bash -c [command]` in [cwd]: in a new process group (perl's
