@@ -61,7 +61,25 @@ class GitInfo {
   final String ref;
 
   /// Reads the commit of [ref] in [root]. Outside git, the sha is `nogit`.
+  /// A remote-tracking ref (`origin/main`) is fetched first, so a deploy
+  /// never takes the commit of the last fetch (presente, 2026-11-30: `ref:
+  /// main` named a stale local branch). A failed fetch throws [StateError].
   static Future<GitInfo> read(String root, String ref) async {
+    final remote = await remoteBranchOf(root, ref);
+    if (remote != null) {
+      final f = await Process.run('git', [
+        'fetch',
+        '--quiet',
+        remote.remote,
+        remote.branch,
+      ], workingDirectory: root);
+      if (f.exitCode != 0) {
+        throw StateError(
+          'git fetch ${remote.remote} ${remote.branch} failed, so $ref may be '
+          'stale: ${'${f.stderr}'.trim()}',
+        );
+      }
+    }
     final r = await Process.run('git', [
       'rev-parse',
       ref,
@@ -78,6 +96,37 @@ class GitInfo {
       ref: ref,
     );
   }
+}
+
+/// The remote and the branch of [ref] when it names a remote-tracking
+/// branch (`origin/main`, `refs/remotes/origin/main`) of a remote of the
+/// checkout at [root]; null for any other ref (a sha, a tag, a local
+/// branch).
+Future<({String remote, String branch})?> remoteBranchOf(
+  String root,
+  String ref,
+) async {
+  final name = ref.startsWith('refs/remotes/')
+      ? ref.substring('refs/remotes/'.length)
+      : ref;
+  final slash = name.indexOf('/');
+  if (slash < 1 || slash == name.length - 1) return null;
+  final r = await Process.run('git', ['remote'], workingDirectory: root);
+  if (r.exitCode != 0) return null;
+  final remotes = '${r.stdout}'.split('\n').map((x) => x.trim()).toSet();
+  final remote = name.substring(0, slash);
+  if (!remotes.contains(remote)) return null;
+  // A local branch named like `origin/x` wins in rev-parse: not fetched.
+  if (!ref.startsWith('refs/remotes/')) {
+    final local = await Process.run('git', [
+      'show-ref',
+      '--verify',
+      '--quiet',
+      'refs/heads/$name',
+    ], workingDirectory: root);
+    if (local.exitCode == 0) return null;
+  }
+  return (remote: remote, branch: name.substring(slash + 1));
 }
 
 class DeployOptions {
@@ -922,6 +971,17 @@ Plan planDeploy({
     guardTo: guardTo,
   );
 }
+
+/// The test stage of a deploy: runs [body], stores the record of [sha]
+/// (and the passes by input hash) on [env]'s server, and throws [Aborted]
+/// when a suite failed. `podship test` runs it alone.
+Future<void> runTestStage(
+  Ctx ctx,
+  EnvConfig env,
+  String sha,
+  TestRun run,
+  Future<List<SuiteResult>> Function() body,
+) => _runTests(ctx, env, sha, run, body);
 
 Future<void> _runTests(
   Ctx ctx,

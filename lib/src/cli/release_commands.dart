@@ -115,6 +115,39 @@ class DeployCommand extends PodshipCommand {
   }
 }
 
+class TestCommand extends PodshipCommand {
+  TestCommand() {
+    argParser
+      ..addOption('ref', help: 'The git ref to test (default: build.ref).')
+      ..addFlag(
+        'full-tests',
+        negatable: false,
+        help:
+            'Run every suite, even one whose inputs passed before (no skip by hash).',
+      );
+  }
+  @override
+  String get name => 'test';
+  @override
+  String get description =>
+      'Run the test suites of a deploy on a commit and record the result, '
+      'without a deploy: a later deploy of the same commit skips them.';
+  @override
+  bool get mutating => true;
+
+  @override
+  Future<int> execute() async {
+    final a = argResults!;
+    return runOp(
+      api.test(
+        env.name,
+        ref: a['ref'] as String?,
+        fullTests: a['full-tests'] == true,
+      ),
+    );
+  }
+}
+
 class RollbackCommand extends PodshipCommand {
   RollbackCommand() {
     argParser

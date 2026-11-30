@@ -136,62 +136,132 @@ Future<SuiteResult> _runLocally(
   String logDir,
   String? hash,
 ) async {
-  {
-    ctx.log.emit(SuiteStarted(s.name, s.command));
-    final watch = Stopwatch()..start();
-    final logFile = File(p.join(logDir, '${s.name}.log'));
-    final sink = logFile.openWrite();
-    final buffer = StringBuffer();
-    final proc = await Process.start('bash', [
-      '-c',
-      s.command,
-    ], workingDirectory: p.join(root, s.dir));
-    await proc.stdin.close();
-    var timedOut = false;
-    final timer = Timer(Duration(seconds: s.timeoutSeconds), () {
-      timedOut = true;
-      proc.kill(ProcessSignal.sigterm);
-    });
-    final seen = <String>{};
-    void onLine(String l) {
-      sink.writeln(l);
-      buffer.writeln(l);
-      final clean = l.replaceAll(RegExp(r'\x1B\[[0-9;]*[A-Za-z]'), '').trim();
-      final f = _failedTest.firstMatch(clean);
-      if (f != null && seen.add(f[1]!)) ctx.log.emit(TestFailed(s.name, f[1]!));
-      if (ctx.log.verbose) ctx.log.output(l);
-    }
-
-    await Future.wait([
-      proc.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .forEach(onLine),
-      proc.stderr
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .forEach(onLine),
-    ]);
-    final code = await proc.exitCode;
-    timer.cancel();
-    await sink.close();
-    final parsed = parseTestOutput(buffer.toString());
-    final r = SuiteResult(
-      suite: s.name,
-      ok: code == 0 && !timedOut,
-      duration: watch.elapsed,
-      passed: parsed.passed,
-      skipped: parsed.skipped,
-      failed: parsed.failed,
-      failures: parsed.failures,
-      exitCode: code,
-      timedOut: timedOut,
-      log: logFile.path,
-      inputsHash: hash,
+  ctx.log.emit(SuiteStarted(s.name, s.command));
+  final watch = Stopwatch()..start();
+  final logFile = File(p.join(logDir, '${s.name}.log'));
+  final sink = logFile.openWrite();
+  final buffer = StringBuffer();
+  final group = await startSuiteProcess(s.command, p.join(root, s.dir));
+  final proc = group.process;
+  await proc.stdin.close();
+  var timedOut = false;
+  Timer? hard;
+  final timer = Timer(Duration(seconds: s.timeoutSeconds), () {
+    timedOut = true;
+    ctx.log.warn(
+      'tests ${s.name}: no end after ${s.timeoutSeconds} s; '
+      'stopping it and its processes',
     );
-    ctx.log.emit(SuiteFinished(r));
-    return r;
+    group.signal(ProcessSignal.sigterm);
+    hard = Timer(suiteKillGrace, () => group.signal(ProcessSignal.sigkill));
+  });
+  final seen = <String>{};
+  void onLine(String l) {
+    sink.writeln(l);
+    buffer.writeln(l);
+    final clean = l.replaceAll(RegExp(r'\x1B\[[0-9;]*[A-Za-z]'), '').trim();
+    final f = _failedTest.firstMatch(clean);
+    if (f != null && seen.add(f[1]!)) ctx.log.emit(TestFailed(s.name, f[1]!));
+    if (ctx.log.verbose) ctx.log.output(l);
   }
+
+  final pipes = [
+    for (final stream in [proc.stdout, proc.stderr])
+      stream
+          .transform(utf8.decoder)
+          .transform(const LineSplitter())
+          .listen(onLine),
+  ];
+  final pipesDone = Future.wait([for (final x in pipes) x.asFuture<void>()]);
+  final code = await proc.exitCode;
+  timer.cancel();
+  // The suite's shell ended, but a process it started (a server, a
+  // browser, a database) may still hold its output open: a deploy of
+  // 2026-11-30 waited 2 h past the suite's timeout for one. Give the
+  // output a short grace, then stop the suite's processes and stop reading.
+  await pipesDone.timeout(
+    suiteOutputGrace,
+    onTimeout: () async {
+      ctx.log.warn(
+        'tests ${s.name}: processes of the suite still held its output '
+        '${suiteOutputGrace.inSeconds} s after it ended; stopped them',
+      );
+      group.signal(ProcessSignal.sigterm);
+      await Future<void>.delayed(const Duration(seconds: 2));
+      group.signal(ProcessSignal.sigkill);
+      for (final x in pipes) {
+        await x.cancel();
+      }
+      return const [];
+    },
+  );
+  hard?.cancel();
+  await sink.close();
+  final parsed = parseTestOutput(buffer.toString());
+  final r = SuiteResult(
+    suite: s.name,
+    ok: code == 0 && !timedOut,
+    duration: watch.elapsed,
+    passed: parsed.passed,
+    skipped: parsed.skipped,
+    failed: parsed.failed,
+    failures: parsed.failures,
+    exitCode: code,
+    timedOut: timedOut,
+    log: logFile.path,
+    inputsHash: hash,
+  );
+  ctx.log.emit(SuiteFinished(r));
+  return r;
+}
+
+/// How long a suite's output may stay open after its shell ends.
+Duration suiteOutputGrace = const Duration(seconds: 30);
+
+/// How long a suite has after SIGTERM (its timeout) before SIGKILL.
+Duration suiteKillGrace = const Duration(seconds: 20);
+
+/// A suite's process, in its own process group when the machine allows it,
+/// so a timeout stops the suite and everything it started.
+class SuiteProcess {
+  SuiteProcess(this.process, {required this.grouped});
+  final Process process;
+
+  /// True when [process] leads its own process group.
+  final bool grouped;
+
+  /// Sends [sig] to the suite's process group (or to the shell alone).
+  void signal(ProcessSignal sig) {
+    if (grouped) {
+      final name = sig == ProcessSignal.sigkill ? 'KILL' : 'TERM';
+      try {
+        Process.runSync('kill', ['-$name', '--', '-${process.pid}']);
+        return;
+      } catch (_) {}
+    }
+    process.kill(sig);
+  }
+}
+
+/// Starts `bash -c [command]` in [cwd]: in a new process group (perl's
+/// setpgrp, then exec, so the shell keeps the pid) when perl exists.
+Future<SuiteProcess> startSuiteProcess(String command, String cwd) async {
+  const perl = '/usr/bin/perl';
+  if (!Platform.isWindows && File(perl).existsSync()) {
+    final proc = await Process.start(perl, [
+      '-e',
+      r'setpgrp(0, 0); exec @ARGV or die "exec: $!"',
+      'bash',
+      '-c',
+      command,
+    ], workingDirectory: cwd);
+    return SuiteProcess(proc, grouped: true);
+  }
+  final proc = await Process.start('bash', [
+    '-c',
+    command,
+  ], workingDirectory: cwd);
+  return SuiteProcess(proc, grouped: false);
 }
 
 /// The script that runs one suite in a container on the server, from the

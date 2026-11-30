@@ -510,6 +510,69 @@ class Podship {
     },
   );
 
+  /// Runs the test suites of [envName] on a commit, as a deploy does,
+  /// and records the result, without building or shipping anything. The
+  /// record (`<sha>.json`) and the passes by input hash are the deploy's:
+  /// a later deploy of the same commit skips every suite that passed here,
+  /// and an environment in `tests.gate` takes the commit. Takes no lock:
+  /// a deploy of the environment may run at the same time.
+  Operation test(String envName, {String? ref, bool fullTests = false}) => _op(
+    'test',
+    envName,
+    {'ref': ref, 'full_tests': fullTests},
+    (ctx, rec) async {
+      final e = config.env(envName);
+      if (config.tests.runner != TestRunner.local) {
+        throw Aborted('podship test runs the local runner only');
+      }
+      final suites = config.tests.forEnv(e.name);
+      if (suites.isEmpty) throw Aborted('${e.name} has no test suites');
+      final git = await GitInfo.read(config.root, ref ?? config.build.ref);
+      if (git.sha == 'nogit') throw Aborted('ref "${git.ref}" not found');
+      rec.data['sha'] = git.sha;
+      final (:state, r: _) = await _load(ctx, e);
+      final inputs = await computeDeployInputs(
+        ctx: ctx,
+        env: e,
+        git: git,
+        state: state,
+        source: SourceMode.git,
+        fullTests: fullTests,
+        skipWeb: true,
+      );
+      final snap = await createExportDir('podship-test-');
+      final run = TestRun();
+      try {
+        ctx.log.info('export ${git.ref} (${_short(git.sha)}) to ${snap.path}');
+        await exportCommit(config.root, git.sha, snap.path);
+        await runTestStage(
+          ctx,
+          e,
+          git.sha,
+          run,
+          () => runSuitesLocally(
+            ctx,
+            suites,
+            snap.path,
+            '${snap.path}.tests',
+            parallel: config.tests.parallel,
+            plan: inputs.suites,
+          ),
+        );
+      } finally {
+        if (run.results.isNotEmpty) {
+          rec.data['tests'] = {
+            'ok': run.ok,
+            'suites': [for (final t in run.results) t.toJson()],
+            'record': ?run.recordPath,
+          };
+        }
+        await snap.delete(recursive: true);
+      }
+    },
+    lock: false,
+  );
+
   static String _short(String sha) =>
       sha.length > 7 ? sha.substring(0, 7) : sha;
 

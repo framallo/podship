@@ -87,6 +87,7 @@ class PodshipRunner extends CommandRunner<int> {
       DoctorCommand(),
       LinkCommand(),
       DeployCommand(),
+      TestCommand(),
       RollbackCommand(),
       PromoteCommand(),
       RestartCommand(),
